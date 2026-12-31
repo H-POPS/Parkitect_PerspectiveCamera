@@ -70,10 +70,7 @@ namespace PerspectiveCamera
         public void TakeOver(Vector3 focus, Vector3 position, Vector3 angles, float lens)
         {
             Setup();
-            LookAt = focus;
-            // We look a little above the ground. Going there along the view keeps the same place in the middle.
-            float up = Bound(new Vector3(focus.x, GetHeight(), focus.z)).y - focus.y;
-            LookAt = _focus = Bound(focus - Quaternion.Euler(angles) * Vector3.forward * (up / Mathf.Sin(angles.x * Mathf.Deg2Rad)));
+            LookAt = _focus = ToGround(focus, Quaternion.Euler(angles), float.MaxValue);
             _gameTan = Mathf.Tan(lens * .5f * Mathf.Deg2Rad);
             _gameTilt = angles.x;
             _gameRotation = angles.y;
@@ -128,7 +125,7 @@ namespace PerspectiveCamera
             float dt = Mathf.Min(Time.unscaledDeltaTime, .1f);
 
             Vector3 target;
-            if (GameCamera.TakePan(this, out target)) LookAt = target;
+            if (GameCamera.TakePan(this, out target)) LookAt = ToGround(target, Quaternion.Euler(Tilt, Rotation, 0f), Distance * .5f);
             ReadZoom();
 
             // The options menu locks the camera of the game too.
@@ -197,6 +194,15 @@ namespace PerspectiveCamera
             if (GameController.Instance.getActiveMouseTool() is Terraformer && Input.GetMouseButton(0)) return LookAt.y;
             float ground = CameraSettings.FollowTerrain ? GameController.Instance.park.getHeightAt(Bound(LookAt)) : 0f;
             return ground + AboveGround;
+        }
+
+        // We look a little above the ground. Going there along the view keeps the same place in the middle of the picture.
+        private Vector3 ToGround(Vector3 point, Quaternion view, float farthest)
+        {
+            LookAt = point;
+            Vector3 forward = view * Vector3.forward;
+            float down = (point.y - Bound(new Vector3(point.x, GetHeight(), point.z)).y) / -forward.y;
+            return Bound(point + forward * Mathf.Clamp(down, -farthest, farthest));
         }
 
         private static Vector3 Bound(Vector3 point)
