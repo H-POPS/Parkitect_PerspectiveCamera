@@ -1,530 +1,269 @@
-﻿using System;
-using System.Data;
-using System.Reflection;
 using Parkitect.UI;
-using PostFX;
 using UnityEngine;
 
 namespace PerspectiveCamera
 {
-    public class PerspectiveCamera : CameraController, IUpdateEvent
+    /// <summary>
+    /// Flies the game's own camera with a wide lens. Only the controller is replaced, not the camera, so everything the
+    /// game and other mods attached to the camera keeps working.
+    /// </summary>
+    public class PerspectiveCamera : CameraController, IUpdateEvent, IStartEvent
     {
-        public bool ShowSettings = true;
+        public const float Lens = 60f;
+        public const float MinDistance = .2f;
+        public const float MaxDistance = 42f;
+        private const float MinTilt = 2f;
+        private const float MaxTilt = 85f;
+        private const float MinHeight = 3f;
+        private const float Edge = .6f;
+        private const float AboveGround = .2f;
+        private const float BlendSeconds = .45f;
+        private const float ShadowDistance = 250f;
+
+        private static readonly float LensTan = Mathf.Tan(Lens * .5f * Mathf.Deg2Rad);
+
         public Vector3 LookAt;
         public float Distance;
         public float Rotation;
         public float Tilt;
-        
-        public float MoveDampening;
-        public float ZoomDampening;
-        public float RotationDampening;
-        public float TiltDampening;
 
-        public Vector3 MinBounds;
-        public Vector3 MaxBounds;
+        private Camera _camera;
+        private Ears _ears;
+        private bool _used;
 
-        public float MinDistance;
-        public float MaxDistance;
-
-        public float MinTilt;
-        public float MaxTilt;
-
-        public bool TerrainHeightViaPhysics;
-        public LayerMask TerrainPhysicsLayerMask;
-
-        public float LookAtHeightOffset;
-
-        public bool TargetVisbilityViaPhysics;
-        public float CameraRadius;
-        public LayerMask TargetVisibilityIgnoreLayerMask;
-
-        public bool FollowBehind;
-        public float FollowRotationOffset;
-
-        public Action<Transform> OnBeginFollow;
-        public Action<Transform> OnEndFollow;
-
-        public bool ShowDebugCameraTarget;
-
-
-        private Vector3 _initialLookAt;
-        private float _initialDistance;
-        private float _initialRotation;
-        private float _initialTilt;
-
+        // What is on the screen, on its way to the values above.
+        private Vector3 _focus;
         private float _currDistance;
         private float _currRotation;
         private float _currTilt;
 
-        private Vector3 _moveVector;
+        // The view of the game's camera, and how far we are from it: 0 is the game's view, 1 is ours.
+        private float _gameTilt;
+        private float _gameRotation;
+        private float _gameHeight;
+        private float _gameTan;
+        private float _blend;
 
-        private GameObject _target;
-        private MeshRenderer _targetRenderer;
+        private GameObject _followed;
+        private Vector3 _lag;
 
-        private Transform _followTarget;
+        private float _sentZoom;
+        private float _near;
+        private float _far;
+        private float _shadows;
 
-        private bool _lastDebugCamera;
-        private PerspectiveCameraKeys _keysScript;
-        private PerspectiveCameraMouse _mouseScript;
-        public Camera Camera;
-        private TiltShift _tiltShift;
+        public bool IsLeaving { get; private set; }
 
-        private FieldInfo animatePanToCoroutineField;
-        private FieldInfo cameraFocusPointField;
+        /// <summary>True when the picture is back at the view of the game's camera.</summary>
+        public bool HasLeft { get { return IsLeaving && _blend <= 0f; } }
 
-        public void Reset()
+        public bool IsFollowing { get { return lockedOnto != null; } }
+
+        private void Setup()
         {
-            _lastDebugCamera = true;
-            LookAtHeightOffset = .2f;
-            TerrainPhysicsLayerMask = 1 << 12;
-
-            TargetVisbilityViaPhysics = false;
-            CameraRadius = 1f;
-            TargetVisibilityIgnoreLayerMask = 0;
-
-            LookAt = new Vector3(10, 0, 22.5f);
-            MoveDampening = 5f;
-            MinBounds = new Vector3(.6f, 3, .6f);
-
-            Distance = 10f;
-            MinDistance = .2f;
-            MaxDistance = 42f;
-            ZoomDampening = 5f;
-
-            Rotation = -90f;
-            RotationDampening = 5f;
-
-            Tilt = 45f;
-            MinTilt = 2f;
-            MaxTilt = 85f;
-            TiltDampening = 5f;
-
-            FollowBehind = false;
-            FollowRotationOffset = 0;
+            if (_camera != null) return;
+            _camera = GetComponent<Camera>();
+            _ears = new Ears();
         }
 
-        protected void Start()
+        /// <summary>Starts from what the game's camera shows and moves on to our own view.</summary>
+        public void TakeOver(Vector3 focus, Vector3 position, Vector3 angles, float lens)
         {
-            ObjectEventManager.remove(this);
-            ObjectEventManager.add(this);
-            _tiltShift = Camera.main.GetComponent<TiltShift>();
-            _keysScript = GetComponent<PerspectiveCameraKeys>();
-            _keysScript = GetComponent<PerspectiveCameraKeys>();
-            _mouseScript = GetComponent<PerspectiveCameraMouse>();
-            Camera = GetComponent<Camera>();
-
-
-            var prop = this.GetType().BaseType?.GetField("controlledCamera", BindingFlags.NonPublic
-                                                                             | BindingFlags.Instance);
-            if (prop != null)
-                prop.SetValue(this, Camera);
-
-            Reset();
-            _keysScript.Reset();
-            _mouseScript.Reset();
-
-            if (GetComponent<Rigidbody>())
-                GetComponent<Rigidbody>().freezeRotation = true;
-
-
-            CreateTarget();
-            Park park = GameController.Instance.park;
-            MaxBounds = new Vector3(park.xSize - .6f, park.ySize, park.zSize - .6f);
-
-            CullingGroupManager.Instance.setTargetCamera(Camera);
-
-
-            EventManager.Instance.OnNightModeChanged += Instance_OnNightModeChanged;
-
-            if (park.parkEntrances.Count > 0)
+            Setup();
+            LookAt = focus;
+            // We look a little above the ground. Going there along the view keeps the same place in the middle.
+            float up = Bound(new Vector3(focus.x, GetHeight(), focus.z)).y - focus.y;
+            LookAt = _focus = Bound(focus - Quaternion.Euler(angles) * Vector3.forward * (up / Mathf.Sin(angles.x * Mathf.Deg2Rad)));
+            _gameTan = Mathf.Tan(lens * .5f * Mathf.Deg2Rad);
+            _gameTilt = angles.x;
+            _gameRotation = angles.y;
+            _gameHeight = (position - LookAt).magnitude * _gameTan;
+            if (!_used)
             {
-                LookAt = park.parkEntrances[0].transform.position;
+                _used = true;
+                Distance = Mathf.Clamp(_gameHeight / LensTan, MinDistance, MaxDistance);
+                Rotation = angles.y;
+                Tilt = Mathf.Clamp(angles.x, MinTilt, MaxTilt);
             }
-
-            _initialLookAt = LookAt;
-            _initialDistance = Distance;
-            _initialRotation = Rotation;
-            _initialTilt = Tilt;
-
             _currDistance = Distance;
             _currRotation = Rotation;
             _currTilt = Tilt;
-
-            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
-            animatePanToCoroutineField = typeof(CameraController).GetField("animatePanToCoroutine", flags);
-            cameraFocusPointField = typeof(CameraController).GetField("cameraFocusPoint", flags);
+            _blend = 0f;
+            _near = _far = _shadows = _sentZoom = -1f;
+            _followed = null;
+            IsLeaving = false;
+            GameCamera.HearWith(_ears.Camera);
+            Place();
+            SendZoom();
         }
 
-        private void Instance_OnNightModeChanged(bool isNightMode)
+        /// <summary>Starts moving to the view that the game's camera is going to have.</summary>
+        public void Leave(float gameDistance)
         {
-            if (isNightMode)
-            {
-                Camera.clearFlags = CameraClearFlags.SolidColor;
-                Camera.backgroundColor = Color.black;
-            }
-            else
-            {
-                Camera.clearFlags = CameraClearFlags.Skybox;
-            }
+            _gameHeight = gameDistance * _gameTan;
+            IsLeaving = true;
         }
 
-        public new void eventUpdate()
+        /// <summary>Undoes a Leave that has not finished.</summary>
+        public void Stay() { IsLeaving = false; }
+
+        public void Stop()
         {
-            // Retrieve the value of the field, and cast as necessary
-            var animatePanToCoroutine = (Coroutine) animatePanToCoroutineField.GetValue(this);
-            if (animatePanToCoroutine != null)
-            {
-                StopCoroutine(animatePanToCoroutine);
-                LookAt = (Vector3) cameraFocusPointField.GetValue(this);
-                animatePanToCoroutineField.SetValue(this, null);
-            }
-
-            _followTarget = lockedOnto?.transform;
-
-            var park = GameController.Instance.park;
-            MaxBounds = new Vector3(park.xSize - .6f, park.ySize, park.zSize - .6f);
-            if (Input.GetKeyUp(Settings.Instance.getKeyMapping("H-POPS@PerspectiveCamera/setting")))
-            {
-                ShowSettings = !ShowSettings;
-            }
-
-            CursorAnchor.Update(Input.GetMouseButton(2));
-
-            var smoothness = PerspectiveCameraSettings.Instance.Smoothness;
-            MoveDampening = smoothness;
-            ZoomDampening = smoothness;
-            RotationDampening = smoothness;
-            TiltDampening = smoothness;
-
-
-
-            if (_lastDebugCamera != ShowDebugCameraTarget)
-            {
-                if (_targetRenderer != null)
-                {
-                    _targetRenderer.enabled = ShowDebugCameraTarget;
-                    _lastDebugCamera = ShowDebugCameraTarget;
-                }
-            }
-
-            Camera.nearClipPlane = .1f;
-
-
-            if (PerspectiveCameraSettings.Instance.TargetFrameRate <= 0)
-            {
-                Camera.farClipPlane = PerspectiveCameraSettings.Instance.RenderDistance;
-            }
-            else if (Time.timeScale != 0)
-            {
-                AdaptFarClipPaneToFps();
-            }
-
-            LUpdate();
+            CursorAnchor.Update(false);
+            GameCamera.HearWith(null);
+            GameCamera.StopLocksAndPans(this);
         }
 
-
-        private void AdaptFarClipPaneToFps()
+        private void OnDestroy()
         {
-            var fps = 1.0f / Time.deltaTime;
-            if (fps < PerspectiveCameraSettings.Instance.TargetFrameRate - 5) Camera.farClipPlane = Math.Max(60, Camera.farClipPlane - 30f * Time.deltaTime);
-            if (fps > PerspectiveCameraSettings.Instance.TargetFrameRate) Camera.farClipPlane = Math.Min(260, Camera.farClipPlane + 20f * Time.deltaTime);
+            if (_ears != null) _ears.Destroy();
         }
-        protected void LUpdate()
+
+        // The game's camera would go to its own starting view here.
+        void IStartEvent.eventStart() { }
+
+        void IUpdateEvent.eventUpdate()
         {
-            //camera.farClipPlane = Distance * 1.5f + 100;
-            float num = 0.02f;
-            if (IsFollowing)
-            {
-                LookAt = _followTarget.position;
-            }
-            else
-            {
-                _moveVector.y = 0;
-                LookAt += Quaternion.Euler(0, Rotation, 0) * _moveVector;
+            if (_camera == null) return;
+            float dt = Mathf.Min(Time.unscaledDeltaTime, .1f);
 
-                var tool = GameController.Instance.getActiveMouseTool();
+            Vector3 target;
+            if (GameCamera.TakePan(this, out target)) LookAt = target;
+            ReadZoom();
 
-                if (tool == null || tool.GetType() != typeof(Terraformer) || !Input.GetMouseButton(0))
-                    LookAt.y = GetHeightAt(LookAt.x, LookAt.z);
-                else
-                    LookAt.y -= LookAtHeightOffset; 
-            }
-
-            LookAt.y += LookAtHeightOffset;
-
+            // The options menu locks the camera of the game too.
+            if (IsLeaving || GameController.Instance.isCameraControlLocked()) CursorAnchor.Update(false);
+            else CameraControls.Read(this, dt);
 
             Tilt = Mathf.Clamp(Tilt, MinTilt, MaxTilt);
             Distance = Mathf.Clamp(Distance, MinDistance, MaxDistance);
-            LookAt = new Vector3(Mathf.Clamp(LookAt.x, MinBounds.x, MaxBounds.x),
-                Mathf.Clamp(LookAt.y, MinBounds.y, MaxBounds.y), Mathf.Clamp(LookAt.z, MinBounds.z, MaxBounds.z));
-
-            if (PerspectiveCameraSettings.Instance.Smoothing)
+            bool following = Follow(dt);
+            if (!following)
             {
-                _currRotation = Mathf.LerpAngle(_currRotation, Rotation, num * RotationDampening);
-                _currDistance = Mathf.Lerp(_currDistance, Distance, num * ZoomDampening);
-                _currTilt = Mathf.LerpAngle(_currTilt, Tilt, num * TiltDampening);
-                _target.transform.position = Vector3.Lerp(_target.transform.position, LookAt, num * MoveDampening);
-            }
-            else
-            {
-                _currRotation = Rotation;
-                _currDistance = Distance;
-                _currTilt = Tilt;
-                _target.transform.position = LookAt;
+                LookAt.y = GetHeight();
+                LookAt = Bound(LookAt);
             }
 
-            _moveVector = Vector3.zero;
+            float step = CameraSettings.Smoothing ? 1f - Mathf.Pow(1f - .02f * CameraSettings.Smoothness, dt * 60f) : 1f;
+            _currRotation = Mathf.LerpAngle(_currRotation, Rotation, step);
+            _currDistance = Mathf.Lerp(_currDistance, Distance, step);
+            _currTilt = Mathf.LerpAngle(_currTilt, Tilt, step);
+            if (!following) _focus = Vector3.Lerp(_focus, LookAt, step);
+            _blend = Mathf.MoveTowards(_blend, IsLeaving ? 0f : 1f, dt / BlendSeconds);
 
-            if (IsFollowing && FollowBehind)
+            Place();
+            SendZoom();
+        }
+
+        // Trains and people have moved since eventUpdate.
+        private new void LateUpdate()
+        {
+            if (_camera == null || !Follow(0f)) return;
+            GameController.Instance.park.checkForceEnableUndergroundMode(LookAt);
+            Place();
+        }
+
+        public void Move(Vector3 sideAndForward)
+        {
+            LookAt += Quaternion.Euler(0f, Rotation, 0f) * sideAndForward;
+            if (_followed != null) GameCamera.StopLocks(this);
+        }
+
+        private bool Follow(float dt)
+        {
+            if (lockedOnto == null)
             {
-                ForceFollowBehind();
+                // What we followed may have left the park.
+                if (!ReferenceEquals(_followed, null)) GameCamera.StopLocks(this);
+                _followed = null;
+                return false;
             }
 
-            if (IsFollowing && TargetVisbilityViaPhysics && DistanceToTargetIsLessThan(1f))
+            Person person = lockedOnto.GetComponent<Person>();
+            LookAt = person != null ? person.getCurrentWorldPositionForVisualization() : lockedOnto.transform.position;
+            if (_followed != lockedOnto)
             {
-                EnsureTargetIsVisible();
+                _followed = lockedOnto;
+                _lag = _focus - LookAt;
+            }
+            _lag *= Mathf.Exp(-5f * dt);
+            _focus = LookAt + _lag;
+            return true;
+        }
+
+        private float GetHeight()
+        {
+            // Dragging the ground up or down must not take the camera along.
+            if (GameController.Instance.getActiveMouseTool() is Terraformer && Input.GetMouseButton(0)) return LookAt.y;
+            float ground = CameraSettings.FollowTerrain ? GameController.Instance.park.getHeightAt(Bound(LookAt)) : 0f;
+            return ground + AboveGround;
+        }
+
+        private static Vector3 Bound(Vector3 point)
+        {
+            Park park = GameController.Instance.park;
+            return new Vector3(Mathf.Clamp(point.x, Edge, park.xSize - Edge), Mathf.Clamp(point.y, MinHeight, park.ySize),
+                Mathf.Clamp(point.z, Edge, park.zSize - Edge));
+        }
+
+        private void Place()
+        {
+            // Both ends show the same height of the park around the focus, whatever the lens. That keeps the change calm.
+            float s = Mathf.SmoothStep(0f, 1f, _blend);
+            float tan = s >= 1f ? LensTan : _gameTan * Mathf.Pow(LensTan / _gameTan, s);
+            float distance = Mathf.Lerp(_gameHeight, _currDistance * LensTan, s) / tan;
+            Quaternion rotation = Quaternion.Euler(Mathf.Lerp(_gameTilt, _currTilt, s), Mathf.LerpAngle(_gameRotation, _currRotation, s), 0f);
+            Vector3 position = _focus - rotation * Vector3.forward * distance;
+            transform.SetPositionAndRotation(position, rotation);
+
+            float lens = s >= 1f ? Lens : 2f * Mathf.Rad2Deg * Mathf.Atan(tan);
+            if (_camera.fieldOfView != lens) _camera.fieldOfView = lens;
+            SetRange(Mathf.Min(distance, position.y - _focus.y + 1f), distance);
+            _ears.Place(_focus, rotation.eulerAngles.y, distance * tan, _camera.aspect);
+        }
+
+        /// <summary>
+        /// How near and how far the camera draws. The near limit grows with the height, in steps, which leaves more
+        /// precision for what is far away. The far limit stays the same: shadows and fog may depend on it.
+        /// </summary>
+        private void SetRange(float height, float distance)
+        {
+            // Below the highest setting the game shortens the shadows to what its own camera needs, which is too short here.
+            float shadows = Settings.Instance.graphicsShadowFadeoutDistance;
+            if (shadows != _shadows)
+            {
+                _shadows = shadows;
+                QualitySettings.shadowDistance = shadows >= 1f ? float.MaxValue : ShadowDistance * shadows;
             }
 
-            // setZoomPercentage(Mathf.InverseLerp(MinDistance, MaxDistance, Distance));
-
-            UpdateCamera();
-            UpdateZoom();
-            if (_dynMethod != null) _dynMethod.Invoke(this, new object[] { });
+            float near = .1f * Mathf.Pow(1.5f, Mathf.Max(0f, Mathf.Floor(Mathf.Log(height * .4f, 1.5f))));
+            float far = CameraSettings.ViewDistance;
+            if (_blend < 1f) far = Mathf.Ceil((far + distance) / 100f) * 100f;
+            // Only on a change: others, such as Better Graphics, may look further than we ask. The game sets both when it zooms.
+            if (near == _near && far == _far && _camera.nearClipPlane == near) return;
+            _camera.nearClipPlane = _near = near;
+            _camera.farClipPlane = _far = far;
         }
 
-
-        public Transform CameraTarget
+        // The tutorial and the land generator set the zoom of the game's camera.
+        private void ReadZoom()
         {
-            get { return _target.transform; }
+            float asked = GameCamera.GetTargetZoom(this);
+            if (_sentZoom < 0f || Mathf.Abs(asked - _sentZoom) < .01f) return;
+            Distance = Mathf.Lerp(MinDistance, MaxDistance, Mathf.InverseLerp(GameCamera.MinZoom(this), GameCamera.MaxZoom(this), asked));
         }
 
-
-        public bool IsFollowing
+        // Sound, outlines, tilt shift and the savegame read the zoom of the game's camera.
+        private void SendZoom()
         {
-            get { return FollowTarget != null; }
-        }
-
-
-        public Transform FollowTarget
-        {
-            get { return _followTarget; }
-        }
-
-
-        public void ResetToInitialValues(bool includePosition, bool snap)
-        {
-            if (includePosition)
-                LookAt = _initialLookAt;
-
-            Distance = _initialDistance;
-            Rotation = _initialRotation;
-            Tilt = _initialTilt;
-
-            if (snap)
+            float zoom = Mathf.Lerp(GameCamera.MinZoom(this), GameCamera.MaxZoom(this), Mathf.InverseLerp(MinDistance, MaxDistance, _currDistance));
+            if (Mathf.Abs(zoom - _sentZoom) > .005f || GameCamera.GetTargetZoom(this) != _sentZoom)
             {
-                _currDistance = Distance;
-                _currRotation = Rotation;
-                _currTilt = Tilt;
-                _target.transform.position = LookAt;
+                _sentZoom = zoom;
+                GameCamera.SetZoom(this, zoom);
+                updateTiltShift();
             }
-        }
-
-
-        public void JumpTo(Vector3 toPosition, bool snap)
-        {
-            EndFollow();
-
-            LookAt = toPosition;
-
-            if (snap)
-            {
-                _target.transform.position = toPosition;
-            }
-        }
-
-
-        public void JumpTo(Transform toTransform, bool snap)
-        {
-            JumpTo(toTransform.position, snap);
-        }
-
-
-        public void JumpTo(GameObject toGameObject, bool snap)
-        {
-            JumpTo(toGameObject.transform.position, snap);
-        }
-
-        public new float GetZoomPercentage()
-        {
-            return Mathf.InverseLerp(this.MinDistance, this.MaxDistance, this.Distance);
-        }
-
-        private new void UpdateZoom()
-        {
-            UpdateAudioMix();
-            UpdateTiltShift();
-        }
-
-        public new void UpdateAudioMix()
-        {
-            if (AudioController.Instance != null)
-            {
-                AudioController.Instance.setZoomLevel(GetZoomPercentage());
-            }
-        }
-
-        public new void UpdateTiltShift()
-        {
-            if (_tiltShift != null)
-            {
-                float num = 1f - GetZoomPercentage();
-                float graphicsTiltShiftIntensity = Settings.Instance.graphicsTiltShiftIntensity;
-                float num2 = Mathf.Lerp(graphicsTiltShiftIntensity * 0.3f, graphicsTiltShiftIntensity, num * num * num);
-                _tiltShift.enabled = (num2 > 0f);
-                _tiltShift.Area = num2;
-            }
-        }
-
-        
-        public void Follow(Transform followTarget, bool snap)
-        {
-            if (_followTarget != null)
-            {
-                OnEndFollow?.Invoke(_followTarget);
-            }
-
-            _followTarget = followTarget;
-
-            if (_followTarget == null) return;
-            if (snap)
-            {
-                LookAt = _followTarget.position;
-            }
-
-            OnBeginFollow?.Invoke(_followTarget);
-        }
-
-        private MethodInfo _dynMethod;
-
-
-        public void Follow(GameObject followTarget, bool snap)
-        {
-            Follow(followTarget.transform, snap);
-        }
-
-
-        public void EndFollow()
-        {
-            base.lockOnto(null);
-            Follow((Transform) null, false);
-        }
-
-
-        public void AddToPosition(float dx, float dy, float dz)
-        {
-            _moveVector += new Vector3(dx, dy, dz);
-        }
-
-
-        private float GetHeightAt(float x, float z)
-        {
-            if (PerspectiveCameraSettings.Instance.FollowTerrain)
-            {
-                var y = MaxBounds.y;
-                var maxDist = MaxBounds.y - MinBounds.y + 1f;
-
-                RaycastHit hitInfo;
-                if (Physics.Raycast(new Vector3(x, y, z), new Vector3(0, -1, 0), out hitInfo, maxDist,
-                    TerrainPhysicsLayerMask))
-                {
-                    return hitInfo.point.y;
-                }
-
-                return 0;
-            }
-
-
-            return 0;
-        }
-
-
-        private void UpdateCamera()
-        {
-            var rotation = Quaternion.Euler(_currTilt, _currRotation, 0);
-            var v = new Vector3(0.0f, 0.0f, -_currDistance);
-            var position = rotation * v + _target.transform.position;
-
-            if (Camera.orthographic)
-            {
-                Camera.orthographicSize = _currDistance;
-            }
-
-
-            transform.rotation = rotation;
-            transform.position = position;
-        }
-
-
-        private void CreateTarget()
-        {
-            _target = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            _target.transform.localScale = new Vector3(0.5f, 0.5f, 0.5f);
-
-            _target.GetComponent<Renderer>().material.color = Color.green;
-
-            var targetCollider = _target.GetComponent<Collider>();
-            if (targetCollider != null)
-            {
-                targetCollider.enabled = false;
-            }
-
-            _targetRenderer = _target.GetComponent<MeshRenderer>();
-            _targetRenderer.enabled = false;
-
-            _target.name = "CameraTarget";
-            _target.transform.position = LookAt;
-        }
-
-        private bool DistanceToTargetIsLessThan(float sqrDistance)
-        {
-            if (!IsFollowing)
-                return true;
-
-            var p1 = _target.transform.position;
-            var p2 = _followTarget.position;
-            p1.y = p2.y = 0;
-            var v = p1 - p2;
-            var vd = v.sqrMagnitude;
-
-            return vd < sqrDistance;
-        }
-
-        private void EnsureTargetIsVisible()
-        {
-            var direction = (transform.position - _target.transform.position);
-            direction.Normalize();
-
-            var distance = Distance;
-
-            RaycastHit hitInfo;
-
-
-            if (Physics.SphereCast(_target.transform.position, CameraRadius, direction, out hitInfo, distance,
-                ~TargetVisibilityIgnoreLayerMask))
-            {
-                if (hitInfo.transform != _target)
-                {
-                    _currDistance = hitInfo.distance - 0.1f;
-                }
-            }
-        }
-
-        private void ForceFollowBehind()
-        {
-            var v = _followTarget.transform.forward * -1;
-            var angle = Vector3.Angle(Vector3.forward, v);
-            var sign = (Vector3.Dot(v, Vector3.right) > 0.0f) ? 1.0f : -1.0f;
-            _currRotation = Rotation = 180f + (sign * angle) + FollowRotationOffset;
+            updateAudioMix();
         }
     }
 }

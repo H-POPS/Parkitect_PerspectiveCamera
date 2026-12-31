@@ -24,6 +24,7 @@ namespace PerspectiveCamera
 
         private static readonly bool IsSupported = Application.platform == RuntimePlatform.WindowsPlayer;
 
+        private static bool _isHidden;
         private static bool _isHolding;
         private static Point _position;
 
@@ -31,6 +32,8 @@ namespace PerspectiveCamera
         {
             if (!holding)
             {
+                if (!_isHidden) return;
+                _isHidden = false;
                 _isHolding = false;
                 Cursor.visible = true;
                 // What the game itself applies for its "lock cursor" option.
@@ -38,6 +41,7 @@ namespace PerspectiveCamera
                 return;
             }
 
+            _isHidden = true;
             Cursor.visible = false;
             if (!IsSupported)
             {

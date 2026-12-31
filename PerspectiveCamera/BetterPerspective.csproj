@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net45</TargetFramework>
+    <TargetFramework>net48</TargetFramework>
     <LangVersion>latest</LangVersion>
     <RootNamespace>PerspectiveCamera</RootNamespace>
   </PropertyGroup>
@@ -25,7 +25,7 @@
     <Company>H-POPS</Company>
 
     <!-- If true: execute Parkitect.exe after build. For single build: dotnet build /p:StartParkitect=true -->
-    <StartParkitect>true</StartParkitect>
+    <StartParkitect>false</StartParkitect>
     <!-- Starts Parkitect via steam. $(SteamExe) must be specified! -->
     <!-- Another advantage of starting via steam: otherwise msbuild waits for Parkitect to close -->
     <UseSteam>true</UseSteam>
@@ -33,9 +33,9 @@
 
   <PropertyGroup>
     <!-- Different on each system -->
-    <ParkitectPath>D:\Games\steamapps\common\Parkitect</ParkitectPath>
-    <ParkitectUserPath>C:\Users\Henrico\Documents\Parkitect</ParkitectUserPath>
-    <SteamExe>C:\Games\Steam\Steam.exe</SteamExe>
+    <ParkitectPath Condition="'$(ParkitectPath)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Parkitect</ParkitectPath>
+    <ParkitectUserPath>$([System.Environment]::GetFolderPath(MyDocuments))\Parkitect</ParkitectUserPath>
+    <SteamExe>C:\Program Files (x86)\Steam\Steam.exe</SteamExe>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -53,10 +53,10 @@
     <Reference Include="Parkitect">
       <HintPath>$(ParkitectPath)/Parkitect_Data\Managed\Parkitect.dll</HintPath>
     </Reference>
-    <Reference Include="ThirdParty.TiltShift.dll">
+    <Reference Include="ThirdParty.TiltShift">
       <HintPath>$(ParkitectPath)/Parkitect_Data\Managed\ThirdParty.TiltShift.dll</HintPath>
     </Reference>
-    <Reference Include="ThirdParty.dll">
+    <Reference Include="ThirdParty">
       <HintPath>$(ParkitectPath)/Parkitect_Data\Managed\ThirdParty.dll</HintPath>
     </Reference>
     <Reference Include="UnityEngine.UI">
@@ -77,7 +77,7 @@
     <Reference Include="UnityEngine.InputLegacyModule">
       <HintPath>$(ParkitectPath)/Parkitect_Data\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
     </Reference>
-    <Reference Include="UnityEngine.InputLegacyModule">
+    <Reference Include="UnityEngine.TextRenderingModule">
       <HintPath>$(ParkitectPath)/Parkitect_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
     </Reference>
   </ItemGroup>
